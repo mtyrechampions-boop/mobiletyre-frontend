@@ -12,6 +12,18 @@ const nextConfig = {
       },
     ],
   },
+  async rewrites() {
+    return [
+      {
+        source: '/guildford',
+        destination: '/api/guildford-proxy',
+      },
+      {
+        source: '/guildford/:path*',
+        destination: '/api/guildford-proxy/:path*',
+      },
+    ];
+  },
 };
 
 export default nextConfig;
