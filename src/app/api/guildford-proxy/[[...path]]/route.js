@@ -6,15 +6,18 @@ export const runtime = 'nodejs';
 const UPSTREAM_ORIGIN = 'https://landingpage-guildford.vercel.app';
 const PUBLIC_BASE_PATH = '/guildford';
 const PUBLIC_ORIGIN = 'https://mobiletyrechampions.com';
+const UPSTREAM_CONNECT_TIMEOUT_MS = 15000;
 
 const FORWARD_REQUEST_HEADERS = [
   'accept',
   'accept-language',
   'content-type',
+  'cookie',
   'range',
   'if-none-match',
   'if-modified-since',
   'rsc',
+  'next-action',
   'next-router-state-tree',
   'next-router-prefetch',
   'next-router-segment-prefetch',
@@ -37,11 +40,18 @@ function rewriteHtmlAndRsc(body) {
     .replaceAll('"/images/', `"${PUBLIC_BASE_PATH}/images/`)
     .replaceAll('"/mtc-hero-video.mp4', `"${PUBLIC_BASE_PATH}/mtc-hero-video.mp4`)
     .replaceAll('"/favicon.webp', `"${PUBLIC_BASE_PATH}/favicon.webp`)
-    // Internal Guildford app routes
+    // Internal Guildford app routes (HTML attributes & RSC flight payloads)
     .replaceAll('"/availability', `"${PUBLIC_BASE_PATH}/availability`)
     .replaceAll('"/booking', `"${PUBLIC_BASE_PATH}/booking`)
     .replaceAll('"/services/', `"${PUBLIC_BASE_PATH}/services/`)
-    // Canonical & OpenGraph URL so they match the /guildford path
+    .replaceAll('"/thank-you"', `"${PUBLIC_BASE_PATH}/thank-you"`)
+    .replaceAll('href="/"', `href="${PUBLIC_BASE_PATH}"`)
+    .replaceAll('href="/#', `href="${PUBLIC_BASE_PATH}/#`)
+    .replaceAll('"href":"/"', `"href":"${PUBLIC_BASE_PATH}"`)
+    .replaceAll('"href":"/#', `"href":"${PUBLIC_BASE_PATH}/#`)
+    .replaceAll('\\"href\\":\\"/\\"', `\\"href\\":\\"${PUBLIC_BASE_PATH}\\"`)
+    .replaceAll('\\"href\\":\\"/#', `\\"href\\":\\"${PUBLIC_BASE_PATH}/#`)
+    // Canonical, OpenGraph, and JSON-LD URLs so they match /guildford
     .replaceAll(
       `<link rel="canonical" href="${UPSTREAM_ORIGIN}/"`,
       `<link rel="canonical" href="${PUBLIC_ORIGIN}${PUBLIC_BASE_PATH}"`
@@ -57,6 +67,11 @@ function rewriteHtmlAndRsc(body) {
     .replaceAll(
       `<meta property="og:url" content="${PUBLIC_ORIGIN}/"`,
       `<meta property="og:url" content="${PUBLIC_ORIGIN}${PUBLIC_BASE_PATH}"`
+    )
+    .replaceAll(`${PUBLIC_ORIGIN}/#`, `${PUBLIC_ORIGIN}${PUBLIC_BASE_PATH}#`)
+    .replaceAll(
+      `"name":"Mobile Tyre Fitting Guildford","item":"${PUBLIC_ORIGIN}/"`,
+      `"name":"Mobile Tyre Fitting Guildford","item":"${PUBLIC_ORIGIN}${PUBLIC_BASE_PATH}"`
     );
 }
 
@@ -68,11 +83,17 @@ function rewriteJavaScript(body) {
     // Static assets inside client bundles
     .replaceAll('"/images/', `"${PUBLIC_BASE_PATH}/images/`)
     .replaceAll('"/mtc-hero-video.mp4"', `"${PUBLIC_BASE_PATH}/mtc-hero-video.mp4"`)
-    // Client router navigation paths
+    // API & client router navigation paths (quotes and template literals)
+    .replaceAll('`/api/', `\`${PUBLIC_BASE_PATH}/api/`)
+    .replaceAll('"/api/', `"${PUBLIC_BASE_PATH}/api/`)
     .replaceAll('`/availability', `\`${PUBLIC_BASE_PATH}/availability`)
     .replaceAll('"/availability', `"${PUBLIC_BASE_PATH}/availability`)
+    .replaceAll('`/booking', `\`${PUBLIC_BASE_PATH}/booking`)
     .replaceAll('"/booking', `"${PUBLIC_BASE_PATH}/booking`)
-    .replaceAll('"/services/', `"${PUBLIC_BASE_PATH}/services/`);
+    .replaceAll('"/services/', `"${PUBLIC_BASE_PATH}/services/`)
+    .replaceAll('"/thank-you"', `"${PUBLIC_BASE_PATH}/thank-you"`)
+    .replaceAll('href:"/"', `href:"${PUBLIC_BASE_PATH}"`)
+    .replaceAll('href:"/#', `href:"${PUBLIC_BASE_PATH}/#`);
 }
 
 function rewriteCss(body) {
@@ -118,11 +139,15 @@ async function handleProxy(request, context) {
     );
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
+
   const init = {
     method: request.method,
     headers,
     redirect: 'manual',
     cache: 'no-store',
+    signal: controller.signal,
   };
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -133,10 +158,18 @@ async function handleProxy(request, context) {
   try {
     upstreamRes = await fetch(upstreamUrl, init);
   } catch (err) {
+    const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
     return NextResponse.json(
-      { error: 'Unable to reach Guildford deployment upstream', detail: err?.message },
-      { status: 502 }
+      {
+        error: isTimeout
+          ? 'Guildford upstream request timed out'
+          : 'Unable to reach Guildford deployment upstream',
+        detail: err?.message,
+      },
+      { status: isTimeout ? 504 : 502 }
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   const resHeaders = new Headers();
@@ -153,6 +186,15 @@ async function handleProxy(request, context) {
   for (const name of passthroughHeaders) {
     const val = upstreamRes.headers.get(name);
     if (val) resHeaders.set(name, val);
+  }
+
+  if (typeof upstreamRes.headers.getSetCookie === 'function') {
+    for (const cookie of upstreamRes.headers.getSetCookie()) {
+      resHeaders.append('set-cookie', cookie);
+    }
+  } else {
+    const setCookie = upstreamRes.headers.get('set-cookie');
+    if (setCookie) resHeaders.set('set-cookie', setCookie);
   }
 
   const location = upstreamRes.headers.get('location');
@@ -221,5 +263,9 @@ export async function HEAD(request, context) {
 }
 
 export async function POST(request, context) {
+  return handleProxy(request, context);
+}
+
+export async function OPTIONS(request, context) {
   return handleProxy(request, context);
 }
