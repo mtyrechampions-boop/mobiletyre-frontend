@@ -45,6 +45,23 @@ const FLIGHT_LENGTH_TAGS = new Set([
 const NEXT_F_PUSH_SCRIPT_RE = /<script([^>]*)>self\.__next_f\.push\(([\s\S]*?)\)<\/script>/g;
 const FLIGHT_SCRIPT_CHUNK_CHARS = 8192;
 
+// Upstream serves its static files with `max-age=0, must-revalidate`; on its own
+// project Vercel's CDN still caches them because they are static build output.
+// Proxied through this function they are dynamic responses, so that header stops
+// the CDN caching them and every image/video byte re-invokes the function for
+// every visitor. Re-stating a cacheable policy keeps the CDN in front of them.
+const IMMUTABLE_ASSET_PREFIX = '/_next/static/';
+const CACHEABLE_MEDIA_RE =
+  /\.(?:mp4|webm|ogv|mov|m4v|webp|avif|png|jpe?g|gif|svg|ico|woff2?|ttf|otf)$/i;
+const PROXY_ASSET_CACHE_CONTROL =
+  'public, max-age=3600, s-maxage=31536000, stale-while-revalidate=86400';
+
+function isCacheableAsset(upstreamPath) {
+  // Build output already arrives immutable; leave it untouched.
+  if (upstreamPath.startsWith(IMMUTABLE_ASSET_PREFIX)) return false;
+  return upstreamPath === '/_next/image' || CACHEABLE_MEDIA_RE.test(upstreamPath);
+}
+
 function buildUpstreamPath(pathSegments = []) {
   if (!pathSegments || pathSegments.length === 0) {
     return '/';
@@ -84,6 +101,12 @@ function rewriteCommonUrls(text) {
     .replaceAll('"/booking', `"${PUBLIC_BASE_PATH}/booking`)
     .replaceAll('"/services/', `"${PUBLIC_BASE_PATH}/services/`)
     .replaceAll('"/thank-you"', `"${PUBLIC_BASE_PATH}/thank-you"`)
+    // Guildford ships its own legal pages; without these the links resolve to the
+    // main MTC app, whose RSC payload comes from a different Next.js build. The
+    // client router then bails out of the landing page with a hard navigation.
+    .replaceAll('"/cookies"', `"${PUBLIC_BASE_PATH}/cookies"`)
+    .replaceAll('"/privacy"', `"${PUBLIC_BASE_PATH}/privacy"`)
+    .replaceAll('"/terms"', `"${PUBLIC_BASE_PATH}/terms"`)
     .replaceAll('"href":"/"', `"href":"${PUBLIC_BASE_PATH}"`)
     .replaceAll('"href":"/#', `"href":"${PUBLIC_BASE_PATH}/#`)
     // Canonical, OpenGraph, and JSON-LD root URLs so they match /guildford
@@ -260,6 +283,12 @@ function rewriteJavaScript(body) {
     .replaceAll('"/booking', `"${PUBLIC_BASE_PATH}/booking`)
     .replaceAll('"/services/', `"${PUBLIC_BASE_PATH}/services/`)
     .replaceAll('"/thank-you"', `"${PUBLIC_BASE_PATH}/thank-you"`)
+    // The cookie-consent banner is a client component, so its legal links live
+    // here rather than in the server HTML. Both quotes are matched so that doc
+    // URLs such as `.../reference/functions/cookies#opts` are left alone.
+    .replaceAll('"/cookies"', `"${PUBLIC_BASE_PATH}/cookies"`)
+    .replaceAll('"/privacy"', `"${PUBLIC_BASE_PATH}/privacy"`)
+    .replaceAll('"/terms"', `"${PUBLIC_BASE_PATH}/terms"`)
     .replaceAll('href:"/"', `href:"${PUBLIC_BASE_PATH}"`)
     .replaceAll('href:"/#', `href:"${PUBLIC_BASE_PATH}/#`);
 }
@@ -363,6 +392,14 @@ async function handleProxy(request, context) {
   } else {
     const setCookie = upstreamRes.headers.get('set-cookie');
     if (setCookie) resHeaders.set('set-cookie', setCookie);
+  }
+
+  if (
+    (upstreamRes.status === 200 || upstreamRes.status === 206) &&
+    !resHeaders.has('set-cookie') &&
+    isCacheableAsset(upstreamPath)
+  ) {
+    resHeaders.set('cache-control', PROXY_ASSET_CACHE_CONTROL);
   }
 
   const location = upstreamRes.headers.get('location');
